@@ -1,0 +1,517 @@
+================================================================================
+         SMART MARKETPLACE BOT — PROJECT PROPOSAL & TECHNICAL PLAN
+================================================================================
+
+Prepared for: Partnership Meeting
+Date: February 2026
+Author: Abulqosim Rafiqov
+
+================================================================================
+1. PROJECT OVERVIEW
+================================================================================
+
+WHAT WE ARE BUILDING:
+A personalized shopping assistant for a single marketplace. The system learns
+what each customer likes (colors, brands, categories, style) and recommends
+products they'll actually want to buy.
+
+The bot lives inside Telegram and/or the store's website. When a customer
+opens it, they see products picked specifically for THEM — not generic listings.
+
+HOW IT WORKS (Simple Explanation):
+1. Customer opens the bot or website
+2. First time: bot asks a few questions (what do you like?)
+3. Bot shows personalized product feed
+4. Customer browses, clicks, searches, buys
+5. System learns from every action
+6. Next time: recommendations get smarter
+
+EXAMPLE USER JOURNEY:
+   Aziza opens the bot for the first time
+   → Bot: "Assalomu alaykum! Sizni qiziqtiruvchi kategoriyalarni tanlang"
+   → Aziza picks: Kiyimlar, Telefonlar
+   → Bot: "Qaysi brendlarni yoqtirasiz?"
+   → Aziza picks: Samsung, Zara
+   → Bot: "Qaysi ranglar yoqadi?"
+   → Aziza picks: Ko'k, Qora
+   → Bot shows: Blue Samsung cases, black Zara dresses, blue phone accessories
+   → Aziza clicks on a dress, adds to favorites
+   → Next day bot sends: "Aziza, sizga yoqishi mumkin!" + similar dresses
+   → Over time, bot knows Aziza's taste better than she does
+
+================================================================================
+2. SYSTEM ARCHITECTURE
+================================================================================
+
+┌─────────────────────────────────────────────────────────┐
+│                      CUSTOMERS                          │
+│              (Telegram / Web App / Website)              │
+└─────────────┬──────────────────────────┬────────────────┘
+              │                          │
+              ▼                          ▼
+┌──────────────────────┐   ┌──────────────────────────┐
+│   TELEGRAM BOT       │   │   WEB APP (Vue.js)       │
+│   - Chat interface   │   │   - Product catalog      │
+│   - Inline search    │   │   - Personal feed        │
+│   - Notifications    │   │   - Favorites & Cart     │
+│   - Onboarding quiz  │   │   - Price history        │
+└──────────┬───────────┘   └────────────┬─────────────┘
+           │                            │
+           ▼                            ▼
+┌─────────────────────────────────────────────────────────┐
+│                    BACKEND API (FastAPI)                 │
+│                                                         │
+│  ┌─────────────┐ ┌──────────────┐ ┌──────────────────┐ │
+│  │ Product     │ │ User Profile │ │ Recommendation   │ │
+│  │ Service     │ │ Service      │ │ Engine           │ │
+│  │             │ │              │ │                  │ │
+│  │ - Search    │ │ - Preferences│ │ - Collaborative  │ │
+│  │ - Filter    │ │ - History    │ │   filtering      │ │
+│  │ - Catalog   │ │ - Behavior   │ │ - Content-based  │ │
+│  │ - Sync      │ │ - Segments   │ │ - AI ranking     │ │
+│  └─────────────┘ └──────────────┘ └──────────────────┘ │
+│                                                         │
+│  ┌─────────────┐ ┌──────────────┐ ┌──────────────────┐ │
+│  │ AI Service  │ │ Analytics    │ │ Notification     │ │
+│  │ (Qwen/LLM) │ │ Service      │ │ Service          │ │
+│  │             │ │              │ │                  │ │
+│  │ - Natural   │ │ - Track      │ │ - Price drops    │ │
+│  │   language  │ │   clicks     │ │ - New arrivals   │ │
+│  │   search    │ │ - Conversion │ │ - Personalized   │ │
+│  │ - Query     │ │   rates      │ │   deals          │ │
+│  │   parsing   │ │ - Popular    │ │ - Restock alerts │ │
+│  └─────────────┘ └──────────────┘ └──────────────────┘ │
+└─────────────────────────┬───────────────────────────────┘
+                          │
+                          ▼
+┌─────────────────────────────────────────────────────────┐
+│                     DATA LAYER                          │
+│                                                         │
+│  ┌─────────────┐ ┌──────────────┐ ┌──────────────────┐ │
+│  │ PostgreSQL  │ │ Redis        │ │ Store Data       │ │
+│  │             │ │              │ │ Source           │ │
+│  │ - Products  │ │ - Cache      │ │                  │ │
+│  │ - Users     │ │ - Sessions   │ │ - API (if given) │ │
+│  │ - Prefs     │ │ - Rate limit │ │ - Scraper        │ │
+│  │ - History   │ │ - Real-time  │ │   (if needed)    │ │
+│  │ - Analytics │ │   counters   │ │                  │ │
+│  └─────────────┘ └──────────────┘ └──────────────────┘ │
+└─────────────────────────────────────────────────────────┘
+
+================================================================================
+3. DATABASE MODELS (What We Store)
+================================================================================
+
+PRODUCTS TABLE (from the store):
+   - id, name, description
+   - category, subcategory
+   - brand
+   - color, size, material (for clothing)
+   - price, original_price, discount_percent
+   - image_url, product_url
+   - rating, review_count
+   - in_stock, stock_quantity
+   - tags (e.g. "yangi", "trend", "chegirma")
+   - created_at, updated_at
+
+USERS TABLE:
+   - telegram_id
+   - name, phone (optional)
+   - language (uz/ru)
+   - joined_at, last_active_at
+
+USER PREFERENCES TABLE (explicit — what they told us):
+   - user_id
+   - favorite_categories    ["phones", "clothing_women", "electronics"]
+   - favorite_brands        ["Samsung", "Zara", "Nike"]
+   - favorite_colors        ["ko'k", "qora", "oq"]
+   - preferred_size         ["M", "L"] (for clothing)
+   - price_range_min        100,000
+   - price_range_max        5,000,000
+   - interests              ["sport", "texnologiya", "moda"]
+
+USER BEHAVIOR TABLE (implicit — what we observe):
+   - user_id
+   - event_type     ("search", "view", "click", "favorite", "cart", "buy")
+   - product_id
+   - query_text     (what they searched)
+   - category       (what category they browsed)
+   - timestamp
+   - session_id
+
+RECOMMENDATIONS LOG TABLE:
+   - user_id
+   - product_id
+   - reason          ("similar_to_viewed", "trending_in_category", "price_drop")
+   - shown_at
+   - clicked         (true/false)
+   - purchased       (true/false)
+
+PRICE HISTORY TABLE:
+   - product_id
+   - price
+   - original_price
+   - recorded_at
+
+================================================================================
+4. RECOMMENDATION ENGINE — HOW IT WORKS
+================================================================================
+
+We use 3 recommendation methods combined:
+
+METHOD 1: CONTENT-BASED FILTERING
+   "Show products similar to what this user already likes"
+
+   How: Each product has attributes (category, brand, color, price range).
+   Each user has a preference profile. Match products to preferences.
+
+   Example:
+   - Aziza likes: Samsung, blue, phones, 2-5M price range
+   - System finds: Samsung Galaxy A54, blue, 3.5M → RECOMMEND
+
+   Algorithm: Cosine similarity between user preference vector and
+   product attribute vector. Simple, fast, works from day 1.
+
+METHOD 2: COLLABORATIVE FILTERING
+   "Users similar to you bought these products"
+
+   How: Find users with similar behavior patterns. Recommend what
+   they liked but this user hasn't seen yet.
+
+   Example:
+   - Aziza bought Samsung Galaxy A54 and JBL naushnik
+   - 50 other users also bought both of those
+   - 30 of those users also bought Samsung Galaxy Watch
+   - → Recommend Samsung Galaxy Watch to Aziza
+
+   Algorithm: Matrix factorization (SVD) or k-Nearest Neighbors.
+   Needs at least 100-500 users to work well.
+
+METHOD 3: AI-POWERED RANKING (Qwen LLM)
+   "Use AI to understand context and intent"
+
+   How: When user searches in natural language, AI understands intent.
+   Also used to generate personalized product descriptions.
+
+   Example:
+   - User: "sovg'a uchun nimsa bor 500 ming gacha?"
+   - AI understands: gift, under 500K, probably wants popular items
+   - Returns: trending gift items under 500K, sorted by popularity
+
+   Also used for: "Why this recommendation?" explanations
+   "Bu Samsung Galaxy A54 — siz Samsung telefonlarini yoqtirasiz
+    va bu narx sizning byudjetingizga mos keladi"
+
+COMBINED SCORING:
+   final_score = (0.4 × content_score) + (0.3 × collaborative_score)
+                 + (0.2 × popularity_score) + (0.1 × recency_score)
+
+   - content_score: how well product matches user preferences
+   - collaborative_score: how much similar users liked it
+   - popularity_score: overall trending/bestseller rank
+   - recency_score: newer products get slight boost
+
+================================================================================
+5. STEP-BY-STEP IMPLEMENTATION PLAN
+================================================================================
+
+PHASE 1: FOUNDATION (Week 1-2)
+─────────────────────────────────────
+   Goal: Connect to partner store, build product database
+
+   Tasks:
+   [1] Meet with store partner, get API access or agree on scraping
+   [2] Design and create database schema (tables above)
+   [3] Build product sync: import all products from the store
+   [4] Product catalog API: search, filter, categories
+   [5] Basic Telegram bot: search products, show results with images
+
+   Deliverable: Bot that can search and show all store products
+
+PHASE 2: USER PROFILES (Week 3-4)
+─────────────────────────────────────
+   Goal: Know who each customer is and what they want
+
+   Tasks:
+   [1] Onboarding flow in Telegram bot:
+       - Welcome message
+       - Category picker (grid of categories with icons)
+       - Brand picker (popular brands)
+       - Color/style picker (if clothing store)
+       - Price range slider
+   [2] User preferences database
+   [3] Track user behavior: every search, click, favorite
+   [4] User profile API: get/update preferences
+   [5] Web app: preference settings page
+
+   Deliverable: Bot knows each user's taste
+
+PHASE 3: BASIC RECOMMENDATIONS (Week 5-6)
+─────────────────────────────────────
+   Goal: Show personalized products
+
+   Tasks:
+   [1] Content-based recommendation engine
+       - Score each product against user preferences
+       - "For You" personalized feed
+   [2] Category-based recommendations
+       - "Trending in your categories"
+   [3] Similar products
+       - "You viewed X, you might like Y"
+   [4] Personal feed in bot: /feed command
+   [5] Web app: personalized homepage
+
+   Deliverable: Each user sees different products based on their taste
+
+PHASE 4: SMART RECOMMENDATIONS (Week 7-8)
+─────────────────────────────────────
+   Goal: Recommendations get smarter over time
+
+   Tasks:
+   [1] Collaborative filtering engine
+       - User similarity matrix
+       - "Users like you also bought..."
+   [2] AI-powered search with Qwen
+       - Natural language understanding
+       - Context-aware results
+   [3] Push notifications:
+       - "New product in your favorite category!"
+       - "Price dropped on item you viewed!"
+       - "Trending today — you might like this"
+   [4] Analytics dashboard for store owner:
+       - Most searched products
+       - Conversion rates
+       - User segments
+
+   Deliverable: Full recommendation system + analytics
+
+PHASE 5: POLISH & SCALE (Week 9-10)
+─────────────────────────────────────
+   Goal: Production-ready, fast, reliable
+
+   Tasks:
+   [1] Performance optimization (caching, query optimization)
+   [2] A/B testing framework for recommendations
+   [3] Admin panel for store owner
+   [4] Rate limiting, security hardening
+   [5] Monitoring, error tracking, logging
+   [6] Deploy to production server
+
+   Deliverable: Ready for real customers
+
+================================================================================
+6. WHAT WE NEED (RESOURCES & COSTS)
+================================================================================
+
+DEVELOPMENT:
+   - 1 developer (full-stack): 10 weeks
+   - Existing codebase (NarxBot) saves ~3 weeks of work
+   - Total effective new development: ~7-8 weeks
+
+SERVER COSTS (Monthly):
+   ┌────────────────────────────┬───────────────┐
+   │ Service                    │ Cost/month     │
+   ├────────────────────────────┼───────────────┤
+   │ VPS Server (4GB RAM)       │ $15-25        │
+   │ PostgreSQL (managed)       │ $0 (on VPS)   │
+   │ Redis (managed)            │ $0 (on VPS)   │
+   │ AI API (OpenRouter/Qwen)   │ $10-30        │
+   │ Domain + SSL               │ $1-2          │
+   │ Telegram Bot API           │ FREE          │
+   ├────────────────────────────┼───────────────┤
+   │ TOTAL                      │ ~$25-60/month │
+   └────────────────────────────┴───────────────┘
+
+   Note: If store has 100K+ products or 10K+ daily users,
+   upgrade to 8GB RAM VPS ($40-50/month)
+
+WHAT WE ALREADY HAVE (from NarxBot):
+   ✓ Telegram bot framework (handlers, keyboards, commands)
+   ✓ FastAPI backend (routes, auth, rate limiting)
+   ✓ Vue.js web app (product cards, search, categories, charts)
+   ✓ PostgreSQL database (products, users, price history)
+   ✓ AI search integration (Qwen via OpenRouter)
+   ✓ Scraper framework (if we need to scrape)
+   ✓ Price tracking & alerts system
+   ✓ Redis caching
+
+WHAT WE BUILD NEW:
+   ✗ User preferences & onboarding
+   ✗ Behavior tracking (clicks, views, searches)
+   ✗ Content-based recommendation engine
+   ✗ Collaborative filtering engine
+   ✗ Personalized feed & notifications
+   ✗ Analytics dashboard for store owner
+   ✗ Store-specific product sync (API or scraper)
+
+================================================================================
+7. TECH STACK
+================================================================================
+
+BACKEND:
+   - Python 3.11
+   - FastAPI (REST API)
+   - SQLAlchemy (async ORM)
+   - PostgreSQL 16 (main database)
+   - Redis 7 (caching, sessions, real-time)
+   - APScheduler (background jobs)
+
+AI & MACHINE LEARNING:
+   - Qwen 2.5 72B via OpenRouter (natural language search)
+   - scikit-learn (collaborative filtering, SVD)
+   - numpy (vector similarity, scoring)
+   - No heavy ML frameworks needed — recommendations are
+     matrix operations, not deep learning
+
+TELEGRAM BOT:
+   - python-telegram-bot v20+
+   - Inline keyboards for onboarding
+   - Web App integration (Mini App inside Telegram)
+
+WEB FRONTEND:
+   - Vue 3 + TypeScript
+   - Tailwind CSS (responsive, mobile-first)
+   - Pinia (state management)
+   - Chart.js (price history, analytics)
+   - Vite 5 (build tool)
+
+DEPLOYMENT:
+   - VPS (Ubuntu) or Railway/Render
+   - Vercel (for web app, free tier)
+   - GitHub (version control)
+
+================================================================================
+8. KEY ALGORITHMS EXPLAINED
+================================================================================
+
+COSINE SIMILARITY (Content-Based):
+   Used to match products to user preferences.
+
+   User profile vector:  [phones=0.9, clothing=0.3, samsung=0.8, blue=0.7]
+   Product A vector:     [phones=1.0, clothing=0.0, samsung=1.0, blue=0.0]
+   Product B vector:     [phones=0.0, clothing=1.0, samsung=0.0, blue=1.0]
+
+   similarity(user, A) = 0.85  → HIGH match, recommend
+   similarity(user, B) = 0.35  → LOW match, skip
+
+MATRIX FACTORIZATION (Collaborative):
+   Users × Products matrix of interactions (views, buys, favorites).
+   Decompose into User-factors × Product-factors.
+   Missing values = predictions.
+
+   Example (simplified):
+   ┌─────────┬──────┬──────┬──────┬──────┐
+   │         │ iPh  │ Sam  │ JBL  │ Nike │
+   ├─────────┼──────┼──────┼──────┼──────┤
+   │ Aziza   │  5   │  4   │  ?   │  1   │  ← predict JBL score
+   │ Bobur   │  5   │  5   │  4   │  1   │
+   │ Charos  │  1   │  1   │  1   │  5   │
+   └─────────┴──────┴──────┴──────┴──────┘
+
+   Aziza is similar to Bobur (both like phones).
+   Bobur rated JBL = 4. → Predict Aziza will like JBL too.
+
+TF-IDF + SEARCH RANKING:
+   For text search, products are ranked by relevance.
+   Term frequency × inverse document frequency.
+   Combined with user preference boost.
+
+   search("blue samsung") →
+     Samsung Galaxy A54 Blue  (relevance=0.95, pref_boost=0.8) → score=1.75
+     Samsung Galaxy S24       (relevance=0.70, pref_boost=0.8) → score=1.50
+     Random Blue Case         (relevance=0.60, pref_boost=0.1) → score=0.70
+
+================================================================================
+9. DATA FLOW — WHAT HAPPENS WHEN
+================================================================================
+
+WHEN USER FIRST OPENS BOT:
+   User → Bot → "Welcome! Let's set up your preferences"
+   User selects categories → saved to user_preferences table
+   User selects brands → saved to user_preferences table
+   User selects colors → saved to user_preferences table
+   → Content-based engine immediately generates first recommendations
+   → Bot shows "Here are products we think you'll like!"
+
+WHEN USER SEARCHES:
+   User types "samsung telefon" →
+   AI parses query → {product: "Samsung telefon", category: "phones", brand: "Samsung"}
+   → Search products in database
+   → Re-rank results using user's preference profile
+   → Track search event in user_behavior table
+   → Return personalized results
+
+WHEN USER VIEWS A PRODUCT:
+   User clicks on Samsung Galaxy A54 →
+   → Track "view" event in user_behavior table
+   → Update user's implicit preferences (more weight to Samsung, phones)
+   → Prepare "similar products" recommendations
+   → Next time: boost Samsung phones in recommendations
+
+WHEN PRODUCT SYNC RUNS (every 1-6 hours):
+   Scheduler triggers →
+   → Fetch new/updated products from store API (or scrape)
+   → Update products table
+   → Record price changes in price_history
+   → Check price alerts: notify users if price dropped
+   → Rebuild recommendation cache for affected categories
+
+WHEN DAILY RECOMMENDATIONS RUN (morning):
+   Scheduler triggers →
+   → For each active user:
+     → Generate top 5-10 recommended products
+     → Check if anything new in their favorite categories
+     → Check if any price drops on viewed items
+   → Send personalized Telegram notification
+   → "Aziza, bugun sizga 3 ta yangi mahsulot tavsiya qilamiz!"
+
+================================================================================
+10. WHAT MAKES THIS DIFFERENT FROM A REGULAR ONLINE STORE
+================================================================================
+
+REGULAR STORE:
+   - Same homepage for everyone
+   - Search returns same results for everyone
+   - No learning, no personalization
+   - Customer has to find products themselves
+
+OUR SYSTEM:
+   - Every user sees DIFFERENT products on homepage
+   - Search results are re-ranked for each user
+   - System LEARNS from every click and purchase
+   - Products find the CUSTOMER, not the other way around
+   - Notifications are personal, not spam
+   - Store owner sees analytics: what users want but can't find
+
+BUSINESS VALUE:
+   - Higher conversion rate (showing relevant products = more sales)
+   - Higher customer retention (personalized experience = come back)
+   - Better inventory decisions (analytics show what customers want)
+   - Competitive advantage (no Uzbek marketplace does this yet)
+
+================================================================================
+11. TIMELINE SUMMARY
+================================================================================
+
+   Week 1-2:   Foundation (product sync, basic bot)
+   Week 3-4:   User profiles & onboarding
+   Week 5-6:   Basic recommendations (content-based)
+   Week 7-8:   Smart recommendations (collaborative + AI)
+   Week 9-10:  Polish, analytics, production deploy
+
+   Total: ~10 weeks from start to production
+   With existing NarxBot code: ~7-8 weeks of actual new work
+
+================================================================================
+12. NEXT STEPS (After This Meeting)
+================================================================================
+
+   1. Confirm which store we are partnering with
+   2. Get API access or agree on data source method
+   3. Define product categories and attributes we need
+   4. Agree on timeline and milestones
+   5. Set up development environment and start Phase 1
+
+================================================================================
+                         END OF PROPOSAL
+================================================================================

@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+*.egg
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# Environment & Secrets
+.env
+.env.local
+.env.production
+
+# Virtual Environment
+.venv
+env/
+venv/
+
+# Node / Frontend
+node_modules/
+webapp/node_modules/
+webapp/dist/
+
+# Temp & Logs
+temp_audio/
+*.log
+*.tmp
+
+# Database
+*.db
+*.sqlite3
+postgres_data/
+redis_data/
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS Files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Binaries
+*.exe

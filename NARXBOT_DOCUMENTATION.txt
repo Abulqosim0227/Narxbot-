@@ -1,0 +1,842 @@
+================================================================================
+                    NARXBOT - FULL TECHNICAL DOCUMENTATION
+                    ======================================
+                    Last updated: 2026-02-06
+================================================================================
+
+
+TABLE OF CONTENTS
+-----------------
+1.  PROJECT OVERVIEW
+2.  DIRECTORY STRUCTURE
+3.  TECH STACK
+4.  DATABASE SCHEMA (PostgreSQL)
+5.  STORES & SCRAPERS (HOW SCRAPING WORKS)
+6.  SHARED CATEGORIES MODULE
+7.  SCHEDULING (WHEN SCRAPING RUNS)
+8.  DATA FLOW (STEP BY STEP)
+9.  TELEGRAM BOT
+10. WEBAPP (Vue 3 Frontend)
+11. API (FastAPI Backend)
+12. ENVIRONMENT VARIABLES (.env)
+13. CHANGES MADE IN THIS SESSION
+14. HOW TO RUN EVERYTHING
+15. TROUBLESHOOTING
+
+
+================================================================================
+1. PROJECT OVERVIEW
+================================================================================
+
+NarxBot is a price comparison platform for Uzbekistan's online marketplaces.
+It scrapes product data from 5 stores (OLX, Uzum, Asaxiy, Mediapark, Texnomart),
+stores it in PostgreSQL, and lets users search/compare prices via:
+  - A Telegram bot (main interface)
+  - A Vue 3 webapp (opens inside Telegram as a Mini App)
+  - A FastAPI REST API (serves data to the webapp)
+
+The system tracks price changes over time and can alert users when prices drop.
+
+
+================================================================================
+2. DIRECTORY STRUCTURE
+================================================================================
+
+narxbot/
+|
+|-- api/                          # FastAPI backend
+|   |-- __init__.py
+|   |-- config.py                 # Settings from .env (pydantic-settings)
+|   |-- database.py               # SQLAlchemy async engine + session
+|   |-- dependencies.py           # FastAPI dependencies
+|   |-- security.py               # JWT auth
+|   |-- main.py                   # FastAPI app entry point
+|   |-- models/                   # SQLAlchemy ORM models
+|   |   |-- __init__.py           # Exports: Store, Product, PriceHistory, User, UserFavorite, PriceAlert
+|   |   |-- store.py              # Store model (stores table)
+|   |   |-- product.py            # Product model (products table)
+|   |   |-- price.py              # PriceHistory model (price_history table)
+|   |   |-- user.py               # User, UserFavorite, PriceAlert models
+|   |-- routes/                   # API endpoints
+|   |   |-- auth.py               # Authentication routes
+|   |   |-- products.py           # Product CRUD routes
+|   |   |-- search.py             # Search endpoint
+|   |-- schemas/                  # Pydantic request/response schemas
+|   |   |-- product.py
+|   |   |-- user.py
+|   |-- services/                 # Business logic
+|       |-- ai.py                 # AI-powered search (Qwen via OpenRouter)
+|       |-- olx.py                # OLX-specific service
+|       |-- price.py              # Price comparison logic
+|       |-- search.py             # Search service
+|
+|-- bot/                          # Telegram bot
+|   |-- __init__.py
+|   |-- main.py                   # Bot entry point + scheduler setup
+|   |-- keyboards.py              # Inline/reply keyboard builders
+|   |-- handlers/
+|       |-- __init__.py
+|       |-- search.py             # /start, /menu, text search, callbacks
+|       |-- alerts.py             # Price alert callback handler
+|       |-- notification_checker.py  # Checks alerts and sends notifications
+|
+|-- scraper/                      # All scraping logic
+|   |-- categories.py             # [NEW] Shared CATEGORIES + PRIORITY_QUERIES
+|   |-- base.py                   # BaseScraper abstract class + ScrapedProduct model
+|   |-- scheduler.py              # API store sync (Uzum, Asaxiy, Mediapark, Texnomart)
+|   |-- olx_scraper.py            # OLX marketplace scraper (200+ queries)
+|   |-- cleaner.py                # Deactivates old/dead products
+|   |-- universal.py              # Legacy universal scraper (Playwright-based)
+|   |-- stores/                   # API-based store scrapers
+|       |-- __init__.py           # Exports all 4 scrapers
+|       |-- uzum.py               # Uzum.uz API scraper
+|       |-- asaxiy.py             # Asaxiy.uz API scraper
+|       |-- mediapark.py          # Mediapark.uz API scraper
+|       |-- texnomart.py          # [NEW] Texnomart.uz API scraper
+|
+|-- webapp/                       # Vue 3 + Vite frontend
+|   |-- src/
+|   |   |-- components/
+|   |   |   |-- CategoryGrid.vue  # Category buttons (3x3 grid, 9 categories)
+|   |   |   |-- ProductCard.vue   # Product display card
+|   |   |   |-- SearchBar.vue     # Search input
+|   |   |-- views/
+|   |   |   |-- HomeView.vue      # Home page with categories
+|   |   |   |-- SearchView.vue    # Search results page
+|   |   |   |-- ProductView.vue   # Single product detail (with price chart)
+|   |   |   |-- FavoritesView.vue # User favorites
+|   |-- vercel.json               # Vercel deployment config
+|   |-- package.json              # Vue dependencies
+|   |-- vite.config.ts            # Vite build config
+|   |-- tailwind.config.js        # Tailwind CSS config
+|
+|-- migrations/                   # Alembic database migrations
+|-- .env                          # Environment variables (secrets, DB URL, etc.)
+|-- .env.example                  # Template for .env
+|-- requirements.txt              # Python dependencies
+|-- docker-compose.yml            # Docker setup
+|-- Dockerfile
+
+
+================================================================================
+3. TECH STACK
+================================================================================
+
+Backend:
+  - Python 3.11
+  - FastAPI (async web framework)
+  - SQLAlchemy 2.0 (async ORM with asyncpg driver)
+  - PostgreSQL (database)
+  - Redis (caching/rate limiting)
+  - Pydantic v2 (data validation)
+  - httpx (async HTTP client for scrapers)
+  - tenacity (retry logic for API calls)
+
+Bot:
+  - python-telegram-bot v20+ (async Telegram bot framework)
+  - APScheduler (AsyncIOScheduler for cron jobs)
+
+Frontend:
+  - Vue 3 (Composition API with <script setup>)
+  - TypeScript
+  - Vite 5 (build tool)
+  - Tailwind CSS (styling)
+  - Vue Router (SPA routing)
+  - Pinia (state management)
+  - Chart.js + vue-chartjs (price history charts)
+  - Deployed on Vercel (https://narxbot.vercel.app)
+
+AI:
+  - Qwen 2.5 72B via OpenRouter API (for smart search)
+
+
+================================================================================
+4. DATABASE SCHEMA (PostgreSQL)
+================================================================================
+
+Database name: online_market
+Connection: postgresql+asyncpg://postgres:123456@localhost:5432/online_market
+
+----- TABLE: stores -----
+Stores represent each marketplace we scrape from.
+
+  Column      | Type         | Notes
+  ------------|------------- |----------------------------------
+  id          | SERIAL PK    | Auto-increment
+  name        | VARCHAR(100) | Unique. e.g. "Uzum", "OLX.uz", "Texnomart"
+  slug        | VARCHAR(50)  | Unique, indexed. e.g. "uzum", "olx", "texnomart"
+  base_url    | VARCHAR(255) | e.g. "https://uzum.uz"
+  api_url     | VARCHAR(255) | Nullable. e.g. "https://api.uzum.uz"
+  logo_url    | VARCHAR(255) | Nullable
+  is_active   | BOOLEAN      | Default true
+  priority    | INTEGER      | Default 0 (higher = shown first)
+  created_at  | TIMESTAMP    | Auto
+  updated_at  | TIMESTAMP    | Auto
+
+Current stores in DB after our changes:
+  1. uzum       - https://uzum.uz         (API: https://api.uzum.uz)
+  2. asaxiy     - https://asaxiy.uz       (API: https://asaxiy.uz/api)
+  3. mediapark  - https://mediapark.uz    (API: https://api.mediapark.uz)
+  4. texnomart  - https://texnomart.uz    (API: https://gateway.texnomart.uz)  [NEW]
+  5. olx        - https://www.olx.uz      (no separate API, uses olx.uz/api/v1)
+
+
+----- TABLE: products -----
+Every scraped product from every store.
+
+  Column         | Type           | Notes
+  ---------------|----------------|----------------------------------
+  id             | SERIAL PK      | Auto-increment
+  store_id       | INTEGER FK     | References stores.id (CASCADE delete)
+  external_id    | VARCHAR(100)   | Store's own product ID (e.g. "12345" or "olx_67890")
+  name           | VARCHAR(500)   | Product name
+  slug           | VARCHAR(500)   | URL slug (nullable)
+  description    | TEXT           | Nullable
+  category       | VARCHAR(200)   | Nullable, indexed. e.g. "phones", "laptops"
+  brand          | VARCHAR(100)   | Nullable, indexed. e.g. "Apple", "Samsung"
+  image_url      | VARCHAR(500)   | Nullable
+  product_url    | VARCHAR(500)   | Full URL to product on store's website
+  current_price  | NUMERIC(15,2)  | Price in UZS (Uzbek sum)
+  original_price | NUMERIC(15,2)  | Nullable. Old/crossed-out price (for discount calc)
+  currency       | VARCHAR(3)     | Default "UZS"
+  rating         | NUMERIC(3,2)   | Nullable. e.g. 4.50
+  review_count   | INTEGER        | Default 0
+  in_stock       | BOOLEAN        | Default true
+  is_active      | BOOLEAN        | Default true (false = deactivated by cleaner)
+  created_at     | TIMESTAMP      | Auto
+  updated_at     | TIMESTAMP      | Auto (updated on every scrape)
+
+Indexes:
+  - idx_product_store_external: UNIQUE(store_id, external_id)  -- prevents duplicates
+  - idx_product_name_search: name                              -- fast text search
+  - idx_product_price: current_price                           -- price sorting
+
+How products are identified:
+  - Each product is unique by (store_id + external_id)
+  - For OLX: external_id = "olx_<olx_listing_id>"
+  - For Uzum/Asaxiy/Mediapark/Texnomart: external_id = store's own product ID
+
+
+----- TABLE: price_history -----
+Tracks every price change for every product.
+
+  Column         | Type          | Notes
+  ---------------|---------------|----------------------------------
+  id             | SERIAL PK     | Auto-increment
+  product_id     | INTEGER FK    | References products.id (CASCADE)
+  price          | NUMERIC(15,2) | The new price
+  original_price | NUMERIC(15,2) | Nullable
+  recorded_at    | TIMESTAMP     | Auto
+
+Index: idx_price_history_product_date(product_id, recorded_at)
+
+When is a row inserted:
+  - When a NEW product is first scraped (initial price record)
+  - When an EXISTING product's price CHANGES during a scrape cycle
+  - This allows building price-over-time charts in the webapp
+
+
+----- TABLE: users -----
+Telegram bot users.
+
+  Column         | Type          | Notes
+  ---------------|---------------|----------------------------------
+  id             | SERIAL PK     |
+  telegram_id    | BIGINT        | Unique, indexed. Telegram user ID
+  username       | VARCHAR(100)  | Nullable. @username
+  first_name     | VARCHAR(100)  | From Telegram
+  last_name      | VARCHAR(100)  | Nullable
+  language_code  | VARCHAR(10)   | Default "uz"
+  is_premium     | BOOLEAN       | Telegram premium flag
+  is_blocked     | BOOLEAN       | If user blocked the bot
+  created_at     | TIMESTAMP     |
+  last_active_at | TIMESTAMP     | Updated on every interaction
+
+
+----- TABLE: user_favorites -----
+Products saved by users.
+
+  Column     | Type       | Notes
+  -----------|------------|----------------------------------
+  id         | SERIAL PK  |
+  user_id    | INTEGER FK | References users.id (CASCADE)
+  product_id | INTEGER FK | References products.id (CASCADE)
+  created_at | TIMESTAMP  |
+
+Unique index: idx_user_favorite_unique(user_id, product_id)
+
+
+----- TABLE: price_alerts -----
+User-set price drop alerts.
+
+  Column       | Type          | Notes
+  -------------|---------------|----------------------------------
+  id           | SERIAL PK     |
+  user_id      | INTEGER FK    | References users.id (CASCADE)
+  product_id   | INTEGER FK    | References products.id (CASCADE)
+  target_price | NUMERIC(15,2) | Alert when price drops below this
+  is_triggered | BOOLEAN       | Default false
+  is_active    | BOOLEAN       | Default true
+  created_at   | TIMESTAMP     |
+  triggered_at | TIMESTAMP     | Nullable. When the alert fired
+
+Index: idx_price_alert_active(product_id, is_active, target_price)
+
+How alerts work:
+  1. User sets alert: "Notify me when iPhone drops below 5,000,000 UZS"
+  2. Every hour, check_alerts_job runs
+  3. For each active alert, checks if product.current_price <= alert.target_price
+  4. If yes: sends Telegram notification, sets is_triggered=true, triggered_at=now
+
+
+================================================================================
+5. STORES & SCRAPERS (HOW SCRAPING WORKS)
+================================================================================
+
+There are TWO scraping systems:
+
+SYSTEM A: API-Based Store Scrapers (scraper/stores/)
+-----------------------------------------------------
+These use direct API calls. Fast, reliable, structured data.
+
+  Store      | File                      | API Base URL                        | Search Endpoint
+  -----------|---------------------------|-------------------------------------|----------------------------------
+  Uzum       | scraper/stores/uzum.py    | https://api.uzum.uz                 | /api/main/search/v2?query=X&limit=50
+  Asaxiy     | scraper/stores/asaxiy.py  | https://asaxiy.uz/api               | /v1/search?q=X&page=1&per_page=50
+  Mediapark  | scraper/stores/mediapark.py| https://api.mediapark.uz           | /api/v1/products/search?q=X&per_page=50
+  Texnomart  | scraper/stores/texnomart.py| https://gateway.texnomart.uz       | /api/v1/products/search?q=X&per_page=50  [NEW]
+
+All 4 scrapers extend BaseScraper (scraper/base.py) which provides:
+  - httpx.AsyncClient with 30s timeout, browser-like User-Agent
+  - @retry decorator: 3 attempts, exponential backoff (2-10 seconds)
+  - Abstract methods: search(), get_product(), get_categories()
+
+Each scraper implements _parse_product() to normalize store-specific JSON into:
+  ScrapedProduct {
+    external_id    -- store's product ID as string
+    name           -- product title
+    slug           -- URL-friendly name
+    description    -- product description
+    category       -- category name from store
+    brand          -- brand name from store
+    image_url      -- product image URL
+    product_url    -- full URL to product page on store website
+    current_price  -- price in UZS (Decimal)
+    original_price -- old price if discounted (Decimal, nullable)
+    rating         -- star rating (Decimal, nullable)
+    review_count   -- number of reviews (int)
+    in_stock       -- availability (bool)
+  }
+
+The scheduler (scraper/scheduler.py) orchestrates SYSTEM A:
+  - Loops through all 4 stores
+  - For each store, searches all 30 PRIORITY_QUERIES
+  - For each query, fetches up to 50 products
+  - Saves new products to DB, updates existing ones
+  - Creates PriceHistory records when prices change
+  - Total potential: 4 stores x 30 queries x 50 products = up to 6,000 products per cycle
+
+
+SYSTEM B: OLX Deep Scraper (scraper/olx_scraper.py)
+-----------------------------------------------------
+OLX uses a separate scraping system because:
+  - It's a classifieds marketplace (different data format)
+  - It has 200+ search queries across 25 categories
+  - Products have different fields (no rating, no reviews, user-listed items)
+
+OLX API: https://www.olx.uz/api/v1/offers/?query=X&limit=40
+
+The OLXScraper:
+  1. Ensures OLX store exists in DB (slug="olx")
+  2. Iterates through ALL categories in CATEGORIES dict
+  3. For each category, runs all queries (e.g. phones: 15 queries)
+  4. Fetches up to 40 products per query
+  5. Parses OLX-specific format:
+     - Extracts price from params array
+     - Converts USD to UZS if needed (rate: 12,000)
+     - Rejects prices > 500,000,000 UZS
+     - Extracts brand from mobile_phone_manufacturer param
+     - Cleans titles (removes bullet chars, normalizes whitespace)
+  6. Saves with external_id = "olx_<listing_id>"
+  7. Sleeps 1 second between queries (rate limiting)
+
+
+SYSTEM C: Legacy Universal Scraper (scraper/universal.py)
+----------------------------------------------------------
+OLD system using Playwright (headless browser). Was used for Uzum/Asaxiy before
+the API-based scrapers were built. Still exists but NO LONGER CALLED by the
+scheduler. Kept for reference/fallback. Uses browser automation to scrape
+rendered web pages.
+
+
+Product Cleaner (scraper/cleaner.py)
+--------------------------------------
+Runs daily at 3:00 AM:
+  1. clean_old_products(days=14): Deactivates products not updated in 14 days
+  2. validate_products(batch_size=50): Checks if OLX listings still exist
+     - HEAD request to product URL
+     - If 404: deactivates the product
+     - If 200: updates the updated_at timestamp
+
+
+================================================================================
+6. SHARED CATEGORIES MODULE
+================================================================================
+
+File: scraper/categories.py  [NEW - created in this session]
+
+This file was created to share search queries between all scrapers.
+Previously, OLX had 200+ queries inline, and the scheduler had 8 hardcoded queries.
+
+PRIORITY_QUERIES (30 queries):
+  Used by API-based scrapers (Uzum, Asaxiy, Mediapark, Texnomart).
+  Runs every 6 hours. Covers the most popular product categories:
+
+  Phones:     iPhone, Samsung Galaxy, Xiaomi, Redmi, Poco, Huawei, Honor
+  Laptops:    MacBook, noutbuk, Lenovo, HP laptop, Dell, Asus, Acer
+  TVs:        televizor, Samsung TV, LG TV, Xiaomi TV
+  Tablets:    iPad, planshet, Samsung Tab
+  Audio:      AirPods, naushnik, JBL, kolonka
+  Watches:    Apple Watch, smart soat, Samsung Watch
+  Gaming:     PlayStation, PS5, Xbox, Nintendo
+  Appliances: konditsioner, muzlatgich, kir yuvish mashinasi, changyutgich, mikrovolnovka
+  Cameras:    fotoaparat, GoPro, dron
+  Office/PC:  monitor, printer, klaviatura
+
+CATEGORIES dict (200+ queries across 25 categories):
+  Used by OLX deep scraper. Runs 2x/day. Full list:
+
+  phones (15)        - iPhone, Samsung Galaxy, Xiaomi, Redmi, Poco, Huawei, Honor,
+                       Realme, Oppo, Vivo, OnePlus, Google Pixel, Nothing Phone, Tecno, Infinix
+  laptops (15)       - MacBook, MacBook Pro/Air, Lenovo ThinkPad/IdeaPad, HP Pavilion/EliteBook,
+                       Dell XPS/Inspiron, Asus ZenBook/ROG, Acer Nitro, MSI Gaming,
+                       Microsoft Surface, Huawei MateBook
+  tvs (10)           - Samsung/LG/Sony/Xiaomi/TCL/Hisense/Philips TV, OLED, QLED, Smart TV
+  headphones (11)    - AirPods, AirPods Pro, Sony WH-1000XM, Samsung Galaxy Buds, JBL,
+                       Beats, Bose, Marshall, Xiaomi Buds, Huawei FreeBuds, Nothing Ear
+  tablets (7)        - iPad, iPad Pro/Air, Samsung Galaxy Tab, Xiaomi Pad, Huawei MatePad, Lenovo Tab
+  watches (7)        - Apple Watch, Samsung Galaxy Watch, Xiaomi Watch, Huawei Watch,
+                       Amazfit, Garmin, smart watch
+  gaming (8)         - PlayStation 5/4, PS5/PS4, Xbox Series/One, Nintendo Switch
+  appliances (12)    - AC, fridge, washing machine, vacuum, microwave, dishwasher,
+                       oven, gas stove, water heater, boiler, hood, freezer
+  furniture (14)     - sofa, bed, wardrobe, table, chair, armchair, dresser, nightstand,
+                       shelf, mattress, bedroom/kitchen/office/kids furniture
+  clothing_men (8)   - jacket, jeans, shirt, suit, sneakers, boots, sweater, t-shirt
+  clothing_women (8) - dress, jacket, jeans, bag, heels, sneakers, blouse, skirt
+  kids (8)           - stroller, crib, clothes, toys, bicycle, car seat, diapers, baby food
+  beauty (9)         - perfume, cosmetics, face cream, shampoo, hair dryer, straightener,
+                       epilator, massager
+  sports (9)         - bicycle, trainer, dumbbells, treadmill, scooter, football, tennis,
+                       skis, snowboard
+  cars (15)          - Chevrolet, Daewoo, Hyundai, Kia, Toyota, BMW, Mercedes, Audi,
+                       Volkswagen, Lexus, Lada, BYD, Chery, Geely, Haval
+  car_parts (9)      - tires, rims, car battery, motor oil, parts, car stereo,
+                       dashcam, navigator, car seat
+  real_estate (7)    - apartment sale/rent, house sale, land, commercial, office, warehouse
+  construction (10)  - cement, brick, tile, laminate, wallpaper, paint, tools, drill,
+                       hammer drill, angle grinder
+  garden (8)         - lawn mower, chainsaw, cultivator, pump, greenhouse, seeds,
+                       seedlings, fertilizer
+  pets (8)           - dog, puppy, cat, kitten, parrot, aquarium, dog food, cat food
+  books (6)          - textbooks, books, fiction, children's books, English book, dictionary
+  music (8)          - guitar, piano, synthesizer, violin, drums, microphone, speakers, amplifier
+  cameras (9)        - Canon/Nikon camera, Sony camera, GoPro, lens, tripod, flash, drone, quadcopter
+  office (9)         - printer, scanner, MFP, projector, monitor, keyboard, mouse,
+                       office chair, desk
+  medical (7)        - blood pressure monitor, glucometer, inhaler, massage chair,
+                       orthopedic mattress, hearing aid, wheelchair
+  antiques (6)       - antiques, old coins, collectibles, vintage, soviet, retro
+
+
+================================================================================
+7. SCHEDULING (WHEN SCRAPING RUNS)
+================================================================================
+
+All scheduling is managed in bot/main.py using APScheduler (AsyncIOScheduler).
+
+BEFORE our changes:
+  06:00  OLX scrape (200+ queries)
+  08:00  Uzum + Asaxiy only (6 queries, limit 20 each)
+  18:00  OLX scrape
+  20:00  Uzum + Asaxiy only (6 queries, limit 20 each)
+  03:00  Product cleanup
+  Every hour: Price alert checks
+
+AFTER our changes:
+  00:00  All API stores scrape (Uzum + Asaxiy + Mediapark + Texnomart, 30 queries, limit 50 each)
+  03:00  Product cleanup (deactivate 14-day old, validate 50 OLX products)
+  06:00  All API stores scrape
+  06:30  OLX deep scrape (200+ queries across 25 categories)
+  12:00  All API stores scrape
+  18:00  All API stores scrape
+  18:30  OLX deep scrape
+  Every hour (:00): Price alert checks
+
+What changed:
+  - API stores now run 4x/day instead of 2x/day
+  - Now scrapes 4 stores instead of 2 (added Mediapark + Texnomart)
+  - Now searches 30 queries instead of 6
+  - Each query fetches 50 products instead of 20
+  - Uses scheduler.run_sync() instead of the old Playwright-based universal.py
+  - OLX shifted to :30 to avoid overlapping with API store scrapes
+
+
+================================================================================
+8. DATA FLOW (STEP BY STEP)
+================================================================================
+
+SCRAPING FLOW (API stores):
+  1. APScheduler triggers scrape_all_stores_job() at 0:00/6:00/12:00/18:00
+  2. Calls scraper.scheduler.run_sync()
+  3. For each store (uzum, asaxiy, mediapark, texnomart):
+     a. Instantiate scraper class (e.g. UzumScraper())
+     b. Open DB session
+     c. Find or create Store record in DB
+     d. For each query in PRIORITY_QUERIES (30 queries):
+        - Call scraper.search(query, limit=50)
+        - scraper makes HTTP GET to store's search API
+        - Response JSON is parsed into list of ScrapedProduct
+        - For each ScrapedProduct:
+          * Check if product exists: SELECT FROM products WHERE store_id=X AND external_id=Y
+          * If EXISTS and price changed:
+            - UPDATE product fields
+            - INSERT INTO price_history (records the price change)
+          * If EXISTS and price same:
+            - UPDATE product fields (name, image, stock, etc.)
+          * If NEW:
+            - INSERT INTO products
+            - INSERT INTO price_history (initial price record)
+        - COMMIT transaction
+     e. Close scraper's HTTP client
+
+SCRAPING FLOW (OLX):
+  1. APScheduler triggers scrape_products_job() at 6:30/18:30
+  2. Creates OLXScraper instance
+  3. Ensures OLX store exists in DB
+  4. For each category in CATEGORIES dict (25 categories):
+     For each query in category (varies, 6-15 per category):
+       a. HTTP GET https://www.olx.uz/api/v1/offers/?query=X&limit=40
+       b. Parse each listing:
+          - Extract price from params (UZS or USD*12000)
+          - Validate price range (0 < price < 500M)
+          - Extract image URL, clean title
+       c. Save batch to DB (upsert by store_id + external_id)
+       d. Sleep 1 second (rate limiting)
+
+SEARCH FLOW (user searches "iPhone"):
+  1. User types "iPhone" in Telegram bot or webapp search bar
+  2. Telegram: search_handler receives text, queries API
+     Webapp: SearchView makes GET /api/search?q=iPhone
+  3. API searches products table:
+     SELECT * FROM products WHERE name ILIKE '%iPhone%' AND is_active=true
+     ORDER BY current_price ASC
+  4. Returns products from ALL stores (OLX, Uzum, Asaxiy, Mediapark, Texnomart)
+  5. User sees results sorted by price, with store name and link
+
+PRICE ALERT FLOW:
+  1. User views a product and sets alert: "Notify when < 5,000,000 UZS"
+  2. INSERT INTO price_alerts (user_id, product_id, target_price, is_active=true)
+  3. Every hour, check_alerts_job() runs:
+     SELECT alerts JOIN products WHERE is_active=true AND current_price <= target_price
+  4. For each triggered alert:
+     - Send Telegram message: "Price dropped! iPhone is now 4,800,000 UZS"
+     - UPDATE price_alerts SET is_triggered=true, triggered_at=now
+
+CLEANUP FLOW (3:00 AM):
+  1. clean_old_products(days=14):
+     UPDATE products SET is_active=false WHERE updated_at < (now - 14 days)
+  2. validate_products(batch_size=50):
+     - SELECT 50 oldest active OLX products
+     - HEAD request to each product URL
+     - If 404: deactivate
+     - If 200: update timestamp
+
+
+================================================================================
+9. TELEGRAM BOT
+================================================================================
+
+Entry point: bot/main.py -> main() -> asyncio.run(run_polling())
+
+Bot token: from .env TELEGRAM_BOT_TOKEN
+WebApp URL: from .env TELEGRAM_WEBHOOK_URL (now https://narxbot.vercel.app)
+
+Commands:
+  /start  -> Welcome message, shows main menu
+  /menu   -> Shows main menu with category buttons
+  /help   -> Same as /menu
+
+Text messages (non-command):
+  -> Treated as search queries
+  -> Searches DB for matching products
+  -> Returns inline results with product cards
+
+Menu button:
+  "NarxBot" button at bottom of chat -> Opens webapp as Telegram Mini App
+  URL is set via bot.set_chat_menu_button(MenuButtonWebApp(...))
+
+Callback queries:
+  "alert:..." pattern -> Handled by alert_handler (set/manage price alerts)
+  Other callbacks -> Handled by callback_handler (pagination, product details)
+
+Important: After changing TELEGRAM_WEBHOOK_URL in .env, you MUST restart the bot
+so it re-registers the menu button URL with Telegram's servers.
+
+
+================================================================================
+10. WEBAPP (Vue 3 Frontend)
+================================================================================
+
+Location: webapp/
+Deployed at: https://narxbot.vercel.app
+Build: npm run build -> outputs to webapp/dist/
+
+Pages:
+  /              -> HomeView (CategoryGrid + featured products)
+  /search?q=X    -> SearchView (search results)
+  /product/:id   -> ProductView (product detail + price history chart)
+  /favorites     -> FavoritesView (saved products)
+
+CategoryGrid.vue (updated in this session):
+  9 categories in 3x3 grid:
+
+  Row 1:  Telefonlar (telefon)    Noutbuklar (noutbuk)     Televizorlar (televizor)
+  Row 2:  O'yinlar (PlayStation)  Soatlar (soat)           Quloqchinlar (naushnik)
+  Row 3:  Konditsioner            Muzlatgich (muzlatgich)  Kameralar (fotoaparat)
+
+  Clicking a category navigates to /search?q=<query>
+
+Vercel config (vercel.json):
+  - Build: npm run build
+  - Output: dist/
+  - Framework: vue
+  - Rewrites:
+    /api/* -> proxied to ngrok backend (https://unrationed-unlovably-yang.ngrok-free.dev/api/*)
+    /*     -> /index.html (SPA fallback)
+  - Headers: ngrok-skip-browser-warning for /api/*
+
+IMPORTANT: The /api/* rewrite proxies to an ngrok tunnel. This means your FastAPI
+backend must be running locally and exposed via ngrok for the webapp to work.
+If ngrok URL changes, update vercel.json and redeploy.
+
+
+================================================================================
+11. API (FastAPI Backend)
+================================================================================
+
+Entry point: api/main.py
+Runs on: localhost (exposed via ngrok)
+
+Database connection: PostgreSQL via asyncpg
+  - Pool size: 20 connections
+  - Max overflow: 10
+  - Pre-ping enabled (checks connection health)
+
+Key endpoints:
+  GET  /api/search?q=<query>     -> Search products across all stores
+  GET  /api/products             -> List products (paginated)
+  GET  /api/products/:id         -> Get single product with price history
+  POST /api/auth/telegram        -> Authenticate via Telegram init data
+  GET  /api/favorites            -> Get user's favorite products
+  POST /api/favorites/:product_id -> Add to favorites
+  DELETE /api/favorites/:product_id -> Remove from favorites
+  POST /api/alerts               -> Create price alert
+  GET  /api/alerts               -> Get user's alerts
+
+Auth: JWT tokens (HS256, 24-hour expiry)
+AI search: Uses Qwen 2.5 72B via OpenRouter for intelligent query understanding
+
+
+================================================================================
+12. ENVIRONMENT VARIABLES (.env)
+================================================================================
+
+  Variable                 | Description                              | Example
+  -------------------------|------------------------------------------|----------------------------------
+  DATABASE_URL             | PostgreSQL async connection string        | postgresql+asyncpg://postgres:123456@localhost:5432/online_market
+  REDIS_URL                | Redis connection string                  | redis://localhost:6379/0
+  TELEGRAM_BOT_TOKEN       | Telegram bot token from @BotFather       | 1234567890:ABCdefGHIjklMNOpqrsTUVwxyz
+  TELEGRAM_WEBHOOK_URL     | Webapp URL for Telegram Mini App button  | https://narxbot.vercel.app
+  JWT_SECRET_KEY           | Secret for signing JWT tokens            | (64-char random hex string)
+  JWT_ALGORITHM            | JWT signing algorithm                    | HS256
+  JWT_EXPIRE_MINUTES       | Token expiry in minutes                  | 1440 (24 hours)
+  RATE_LIMIT_PER_MINUTE    | API rate limit                           | 60
+  SCRAPER_INTERVAL_MINUTES | (unused by current scheduler)            | 30
+  DEBUG                    | Enable debug mode (verbose SQL, CORS *)  | false
+  OPENROUTER_API_KEY       | API key for OpenRouter (AI search)       | sk-or-...
+  OPENROUTER_MODEL         | AI model for smart search                | qwen/qwen-2.5-72b-instruct
+  ALLOWED_ORIGINS          | CORS allowed origins (comma-separated)   | https://narxbot.vercel.app
+  POSTGRES_PASSWORD        | (for Docker Compose)                     | 123456
+
+
+================================================================================
+13. CHANGES MADE IN THIS SESSION
+================================================================================
+
+GOAL: Expand scraping from 8 queries on 2 stores to 30 queries on 4 stores,
+add Texnomart, reuse OLX's comprehensive categories, and update the webapp.
+
+NEW FILES CREATED:
+------------------
+
+1. scraper/categories.py
+   - Extracted CATEGORIES dict from olx_scraper.py (was inline, ~113 lines)
+   - Added PRIORITY_QUERIES list (30 top product search terms)
+   - Now imported by both olx_scraper.py and scheduler.py
+   - Single source of truth for all search queries
+
+2. scraper/stores/texnomart.py
+   - New Texnomart scraper (TexnomartScraper class)
+   - Extends BaseScraper from scraper/base.py
+   - API: https://gateway.texnomart.uz/api/v1/products/search
+   - Same pattern as MediaparkScraper (similar API structure)
+   - Handles: search, get_product, get_categories, _parse_product
+   - Parses: sale_price/price, old_price, image, slug, category, brand, rating
+
+
+FILES MODIFIED:
+---------------
+
+3. scraper/stores/__init__.py
+   BEFORE: Exported 3 scrapers (UzumScraper, AsaxiyScraper, MediaparkScraper)
+   AFTER:  Exported 4 scrapers (+ TexnomartScraper)
+
+4. scraper/scheduler.py
+   BEFORE:
+     - SCRAPERS dict: 3 stores (uzum, asaxiy, mediapark)
+     - popular_queries: 8 hardcoded strings
+   AFTER:
+     - SCRAPERS dict: 4 stores (+ texnomart)
+     - Uses PRIORITY_QUERIES from categories.py (30 queries)
+     - Imports: added TexnomartScraper, PRIORITY_QUERIES
+
+5. scraper/olx_scraper.py
+   BEFORE: CATEGORIES dict defined inline (~113 lines, lines 13-125)
+   AFTER:  Single import: from scraper.categories import CATEGORIES
+   (Removed ~113 lines, replaced with 1 import line)
+
+6. bot/main.py
+   BEFORE:
+     - scrape_uzum_asaxiy_job(): Used universal.py (Playwright), 6 queries, limit 20
+     - Schedule: OLX at 6:00/18:00, Uzum/Asaxiy at 8:00/20:00
+   AFTER:
+     - scrape_all_stores_job(): Uses scheduler.run_sync() (API-based, all 4 stores)
+     - Schedule: API stores at 0:00/6:00/12:00/18:00, OLX at 6:30/18:30
+     - Log message updated to reflect new schedule
+
+7. webapp/src/components/CategoryGrid.vue
+   BEFORE: 6 categories (telefon, noutbuk, televizor, konditsioner, naushnik, soat)
+   AFTER:  9 categories in 3x3 grid:
+     + PlayStation -> "O'yinlar" (gaming)
+     + muzlatgich -> "Muzlatgich" (refrigerator)
+     + fotoaparat -> "Kameralar" (cameras)
+
+8. .env
+   BEFORE: TELEGRAM_WEBHOOK_URL=https://webapp-pi-khaki.vercel.app (dead URL)
+   AFTER:  TELEGRAM_WEBHOOK_URL=https://narxbot.vercel.app
+
+
+IMPACT SUMMARY:
+  - Queries per API scrape cycle: 8 -> 30 (3.75x more)
+  - Stores scraped: 3 -> 4 (+Texnomart)
+  - Products per query: 20 -> 50 (2.5x more)
+  - API scrape frequency: 2x/day -> 4x/day (2x more)
+  - Max products per API cycle: 2 stores * 8 queries * 20 = 320
+                            ->  4 stores * 30 queries * 50 = 6,000 (18.75x more)
+  - Webapp categories: 6 -> 9
+
+
+================================================================================
+14. HOW TO RUN EVERYTHING
+================================================================================
+
+PREREQUISITES:
+  - Python 3.11+
+  - PostgreSQL running on localhost:5432 (database: online_market)
+  - Redis running on localhost:6379
+  - Node.js 18+ (for webapp)
+  - ngrok (to expose local API for webapp)
+
+STEP 1: Start PostgreSQL and Redis
+  (Should already be running as services)
+
+STEP 2: Start the FastAPI backend
+  cd C:\Users\Admin\Desktop\qwen-rag-ru\n8n\narxbot
+  uvicorn api.main:app --reload --port 8000
+
+STEP 3: Expose API via ngrok
+  ngrok http 8000
+  (Copy the ngrok URL and update vercel.json if it changed)
+
+STEP 4: Start the Telegram bot (includes all scheduled scrapers)
+  cd C:\Users\Admin\Desktop\qwen-rag-ru\n8n\narxbot
+  python -m bot.main
+
+  This starts:
+    - Telegram bot polling
+    - All scheduled scraper jobs
+    - Price alert checker
+
+STEP 5: (Optional) Run scraper manually
+  # Run all API store scrapers once:
+  cd C:\Users\Admin\Desktop\qwen-rag-ru\n8n\narxbot
+  python -m scraper.scheduler
+
+  # Run OLX scraper once:
+  python -m scraper.olx_scraper
+
+STEP 6: (Optional) Rebuild and deploy webapp
+  cd C:\Users\Admin\Desktop\qwen-rag-ru\n8n\narxbot\webapp
+  npm run build
+  vercel --prod --force
+
+
+================================================================================
+15. TROUBLESHOOTING
+================================================================================
+
+PROBLEM: "404 DEPLOYMENT_NOT_FOUND" in Telegram bot WebApp
+  CAUSE: Bot has old webapp URL cached. The .env TELEGRAM_WEBHOOK_URL was pointing
+         to a dead Vercel deployment (webapp-pi-khaki.vercel.app).
+  FIX:
+    1. Ensure .env has: TELEGRAM_WEBHOOK_URL=https://narxbot.vercel.app
+    2. Restart the bot: python -m bot.main
+    3. In Telegram: type /start to re-register the menu button
+    4. Clear Telegram cache / restart Telegram app
+
+PROBLEM: "404 DEPLOYMENT_NOT_FOUND" in browser
+  CAUSE: Vercel project was disconnected/deleted.
+  FIX:
+    cd webapp
+    vercel (re-link to project)
+    vercel --prod --force
+
+PROBLEM: Database connection error (CancelledError / asyncpg connect fails)
+  CAUSE: PostgreSQL not running, or previous process was interrupted.
+  FIX:
+    1. Check PostgreSQL is running: Test-NetConnection localhost -Port 5432
+    2. Simply restart: python -m bot.main
+
+PROBLEM: Scraper returns 0 products for a store
+  CAUSE: Store API may have changed, or rate limiting.
+  FIX:
+    1. Test manually: python -c "import asyncio; from scraper.stores.uzum import UzumScraper; ..."
+    2. Check if API endpoint still works (curl/browser)
+    3. The @retry decorator handles transient failures (3 attempts)
+
+PROBLEM: Webapp shows no products / empty search
+  CAUSE: Database is empty (scrapers haven't run yet) or API not accessible.
+  FIX:
+    1. Run scrapers: python -m scraper.scheduler
+    2. Check ngrok is running and vercel.json has correct ngrok URL
+    3. Check ALLOWED_ORIGINS in .env includes narxbot.vercel.app
+
+PROBLEM: Price alerts not sending
+  CAUSE: Bot instance not stored in _bot_instance variable.
+  FIX: Make sure bot is started via python -m bot.main (not just the API)
+
+
+================================================================================
+END OF DOCUMENTATION
+================================================================================

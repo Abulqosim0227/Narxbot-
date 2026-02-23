@@ -1,0 +1,18 @@
+[project]
+name = "narxbot"
+version = "1.0.0"
+description = "Price comparison bot for Uzbekistan market"
+requires-python = ">=3.11"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+ignore_missing_imports = true
